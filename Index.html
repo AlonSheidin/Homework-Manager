@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Homework">
+  <meta name="theme-color" content="#FFFFFF">
+  <title>Homework Manager</title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+
+  <!-- ══════ Top Bar ══════ -->
+  <header class="top-bar">
+    <h1 class="top-bar-title" id="view-title">Today</h1>
+    <span class="top-bar-date" id="top-bar-date"></span>
+  </header>
+
+  <!-- ══════ Main Content ══════ -->
+  <main class="content" id="content">
+    <div class="task-list" id="task-list">
+      <div class="loading-state" id="loading-state">Loading tasks…</div>
+    </div>
+  </main>
+
+  <!-- ══════ FAB (Add Task) ══════ -->
+  <button class="fab" id="fab-add" aria-label="Add task">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+      <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.5"
+            stroke-linecap="round"/>
+    </svg>
+  </button>
+
+  <!-- ══════ Bottom Navigation ══════ -->
+  <nav class="bottom-nav" id="bottom-nav">
+    <button class="nav-item" data-view="inbox">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M19 3H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V5a2 2 0 00-2-2zm-7 14l-5-5h3V8h4v4h3l-5 5z"/></svg>
+      <span class="nav-label">Inbox</span>
+    </button>
+    <button class="nav-item active" data-view="today">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V6a2 2 0 00-2-2zm0 16H5V10h14v10zM9 14H7v-2h2v2zm4 0h-2v-2h2v2zm4 0h-2v-2h2v2z"/></svg>
+      <span class="nav-label">Today</span>
+    </button>
+    <button class="nav-item" data-view="upcoming">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67V7z"/></svg>
+      <span class="nav-label">Upcoming</span>
+    </button>
+    <button class="nav-item" data-view="courses">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M18 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V4a2 2 0 00-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/></svg>
+      <span class="nav-label">Courses</span>
+    </button>
+    <button class="nav-item" data-view="done">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg>
+      <span class="nav-label">Done</span>
+    </button>
+  </nav>
+
+  <!-- ══════ Bottom Sheet Overlay ══════ -->
+  <div class="sheet-overlay" id="sheet-overlay"></div>
+
+  <!-- ══════ Bottom Sheet (Add / Edit Task) ══════ -->
+  <div class="bottom-sheet" id="bottom-sheet">
+    <div class="sheet-handle-bar"><div class="sheet-handle"></div></div>
+
+    <div class="sheet-body">
+      <!-- Quick-Add Input -->
+      <div class="quick-add-wrap">
+        <input type="text" id="quick-add-input" class="quick-add-input"
+               placeholder="e.g. Read Ch5 #Calc2 due fri work tom 2pm 1h30m"
+               autocomplete="off" autocapitalize="sentences" spellcheck="false">
+        <div class="preview-chips" id="preview-chips"></div>
+      </div>
+
+      <div class="sheet-divider"></div>
+
+      <!-- Form Fields -->
+      <div class="form-group">
+        <label for="field-title">Title</label>
+        <input type="text" id="field-title" class="form-input"
+               placeholder="What needs to be done?">
+      </div>
+
+      <div class="form-group">
+        <label for="field-description">Description / Notes</label>
+        <textarea id="field-description" class="form-input form-textarea" rows="2"
+                  placeholder="Add details, instructions, or question numbers…"></textarea>
+      </div>
+
+      <div class="form-group course-autocomplete-wrapper">
+        <label for="field-course">Course</label>
+        <input type="text" id="field-course" class="form-input"
+               placeholder="e.g. Calc2, Physics, CS101" autocomplete="off">
+        <div id="course-autocomplete-dropdown" class="course-autocomplete-dropdown"></div>
+      </div>
+
+      <!-- ── Dates & Scheduling ── -->
+      <div class="form-row">
+        <div class="form-group flex-1">
+          <label for="field-opens">Opens Date</label>
+          <input type="date" id="field-opens" class="form-input">
+        </div>
+        <div class="form-group flex-1">
+          <label for="field-due">Due Date</label>
+          <input type="date" id="field-due" class="form-input">
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group flex-1">
+          <label for="field-work-start">Work Start</label>
+          <input type="datetime-local" id="field-work-start" class="form-input">
+        </div>
+        <div class="form-group flex-1">
+          <label for="field-work-end">Work End</label>
+          <input type="datetime-local" id="field-work-end" class="form-input">
+        </div>
+      </div>
+
+      <!-- ── Notifications Section ── -->
+      <div class="notifications-section">
+        <div class="notifications-header">
+          <div class="notifications-label-wrap">
+            <svg class="notifications-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="notifications-title">Notifications</span>
+          </div>
+          <button type="button" class="btn-text" id="btn-add-notification">+ Add notification</button>
+        </div>
+        <div id="notifications-list" class="notifications-list"></div>
+      </div>
+
+      <!-- ══════ Subtasks Section ══════ -->
+      <div class="subtasks-section">
+        <div class="subtasks-header">
+          <span class="subtasks-label">Subtasks <span id="subtasks-count" class="subtasks-count"></span></span>
+          <button type="button" class="btn-text" id="btn-add-subtask">+ Add Subtask</button>
+        </div>
+        <div id="subtasks-list" class="subtasks-list"></div>
+      </div>
+
+      <div class="sheet-actions">
+        <button class="btn btn-cancel" id="btn-cancel">Cancel</button>
+        <button class="btn btn-save" id="btn-save">Save Task</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════ Course Edit Bottom Sheet ══════ -->
+  <div class="sheet-overlay" id="course-sheet-overlay"></div>
+  <div class="bottom-sheet course-sheet" id="course-sheet">
+    <div class="sheet-handle-bar"><div class="sheet-handle"></div></div>
+    <div class="sheet-body">
+      <div class="course-sheet-title-row">
+        <h2 id="course-sheet-title" style="font-size:18px; font-weight:700;">Edit Course</h2>
+      </div>
+
+      <div class="form-group" style="margin-top:12px;">
+        <label for="course-name-input">Course Name</label>
+        <input type="text" id="course-name-input" class="form-input" placeholder="e.g. Calc2, Physics, CS101">
+      </div>
+
+      <!-- Main Course Color (App & Default) -->
+      <div class="form-group">
+        <label>Course Color (App & Calendar)</label>
+        <div class="color-picker-row">
+          <div class="color-palette" id="course-main-palette"></div>
+          <input type="color" id="course-custom-color" class="custom-color-input" title="Custom color picker">
+        </div>
+      </div>
+
+      <!-- Google Calendar Specific Colors -->
+      <div class="form-group">
+        <div class="calendar-colors-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <label style="margin:0; font-weight:600;">Calendar Event Colors</label>
+          <span style="font-size:12px; color:var(--text-sec);">Google Calendar</span>
+        </div>
+        
+        <div class="cal-color-row">
+          <div class="cal-color-item">
+            <span class="cal-color-label">📂 Opens Event</span>
+            <div class="cal-color-select-wrap">
+              <span class="cal-color-preview" id="preview-open-color"></span>
+              <select id="course-open-color" class="form-input cal-color-select"></select>
+            </div>
+          </div>
+
+          <div class="cal-color-item">
+            <span class="cal-color-label">📅 Due Event</span>
+            <div class="cal-color-select-wrap">
+              <span class="cal-color-preview" id="preview-due-color"></span>
+              <select id="course-due-color" class="form-input cal-color-select"></select>
+            </div>
+          </div>
+
+          <div class="cal-color-item">
+            <span class="cal-color-label">⏰ Work Sessions</span>
+            <div class="cal-color-select-wrap">
+              <span class="cal-color-preview" id="preview-work-color"></span>
+              <select id="course-work-color" class="form-input cal-color-select"></select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sheet-actions" style="margin-top:20px;">
+        <button class="btn btn-cancel" id="btn-course-cancel">Cancel</button>
+        <button class="btn btn-save" id="btn-course-save">Save Course</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════ Toast Container ══════ -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <?!= include('App.js'); ?>
+</body>
+</html>

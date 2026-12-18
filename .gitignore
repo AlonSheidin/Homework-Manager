@@ -1,0 +1,18 @@
+# Personal Google Apps Script project ID (each user generates their own via `clasp create`)
+.clasp.json
+.clasprc.json
+
+# Credentials / environment / dependencies
+.env
+*.env
+node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+
+# Outdated local PDF (replaced by README.md)
+Deployment Guide.pdf

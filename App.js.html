@@ -1,0 +1,1726 @@
+<script>
+/* ═══════════════════════════════════════════════════════════════
+   App.js — Client-side logic (Todoist-inspired homework manager)
+   Features: Tasks, Subtasks, Google Calendar Reminders, Notes.
+   XSS-safe: all user data rendered via textContent / safe DOM.
+   ═══════════════════════════════════════════════════════════════ */
+(function () {
+  'use strict';
+
+  /* ═══════ State ═══════ */
+  var tasks = [];
+  var courseSettings = {};
+  var currentView = 'today';
+  var editingTaskId = null;
+  var currentFormSubtasks = [];
+  var currentFormNotifications = [];
+
+  /* ═══════ Constants ═══════ */
+  var GCAL_COLORS = [
+    { id: '1',  name: 'Lavender',  hex: '#7986CB' },
+    { id: '2',  name: 'Sage',      hex: '#33B679' },
+    { id: '3',  name: 'Grape',     hex: '#8E24AA' },
+    { id: '4',  name: 'Flamingo',  hex: '#E67C73' },
+    { id: '5',  name: 'Banana',    hex: '#F6BF26' },
+    { id: '6',  name: 'Tangerine', hex: '#F4511E' },
+    { id: '7',  name: 'Peacock',   hex: '#039BE5' },
+    { id: '8',  name: 'Graphite',  hex: '#616161' },
+    { id: '9',  name: 'Blueberry', hex: '#3F51B5' },
+    { id: '10', name: 'Basil',     hex: '#0B8043' },
+    { id: '11', name: 'Tomato',    hex: '#D50000' }
+  ];
+  var COURSE_COLORS = [
+    '#7986CB','#33B679','#8E24AA','#E67C73','#F6BF26',
+    '#F4511E','#039BE5','#616161','#3F51B5','#0B8043','#D50000'
+  ];
+  var DAY_ABBR  = ['sun','mon','tue','wed','thu','fri','sat'];
+  var DAY_FULL  = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  var MON_ABBR  = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+  /* ═══════ Boot ═══════ */
+  document.addEventListener('DOMContentLoaded', init);
+
+  function init() {
+    setTopBarDate();
+    setupNavigation();
+    setupFAB();
+    setupBottomSheet();
+    setupCourseEditUI();
+    setupNotificationsUI();
+    setupSubtasksUI();
+    setupCourseAutocomplete();
+    setupQuickAdd();
+    loadTasks();
+  }
+
+  function setTopBarDate() {
+    var d = new Date();
+    var el = document.getElementById('top-bar-date');
+    if (el) el.textContent = DAY_FULL[d.getDay()] + ', ' + MON_ABBR[d.getMonth()] + ' ' + d.getDate();
+  }
+
+  /* ═══════ Data Loading ═══════ */
+  function loadTasks() {
+    google.script.run
+      .withSuccessHandler(function (data) {
+        if (Array.isArray(data)) {
+          tasks = data;
+        } else if (data && data.tasks) {
+          tasks = data.tasks || [];
+          courseSettings = data.courseSettings || {};
+        } else {
+          tasks = [];
+        }
+        var loadingEl = document.getElementById('loading-state');
+        if (loadingEl) loadingEl.style.display = 'none';
+        renderCurrentView();
+      })
+      .withFailureHandler(function (err) {
+        var loadingEl = document.getElementById('loading-state');
+        if (loadingEl) loadingEl.textContent = 'Failed to load. Pull down to retry.';
+        showToast('Load error: ' + err.message, 'error');
+      })
+      .getInitialData();
+  }
+
+  /* ═══════ Navigation ═══════ */
+  function setupNavigation() {
+    var items = document.querySelectorAll('.nav-item');
+    for (var i = 0; i < items.length; i++) {
+      items[i].addEventListener('click', onNavClick);
+    }
+  }
+
+  function onNavClick(e) {
+    var btn = e.currentTarget;
+    currentView = btn.dataset.view;
+    var items = document.querySelectorAll('.nav-item');
+    for (var i = 0; i < items.length; i++) items[i].classList.remove('active');
+    btn.classList.add('active');
+
+    // Update header title
+    var titles = { inbox:'Inbox', today:'Today', upcoming:'Upcoming', courses:'Courses', done:'Completed' };
+    document.getElementById('view-title').textContent = titles[currentView] || '';
+
+    renderCurrentView();
+  }
+
+  /* ═══════ Rendering ═══════ */
+  function renderCurrentView() {
+    var c = document.getElementById('task-list');
+    c.innerHTML = '';
+
+    switch (currentView) {
+      case 'inbox':    renderList(c, filterInbox(),  'No undated tasks — nice!'); break;
+      case 'today':    renderList(c, filterToday(),  'All clear for today 🎉'); break;
+      case 'upcoming': renderUpcoming(c); break;
+      case 'courses':  renderCourses(c); break;
+      case 'done':     renderList(c, filterDone(),   'No completed tasks yet'); break;
+    }
+  }
+
+  /* ── Filters ── */
+  function filterInbox() {
+    return tasks.filter(function (t) {
+      if (t.status === 'DONE') return false;
+      // Tasks with only an opens date stay in Inbox until a due date or work session is set
+      if (t.due_date || t.work_start) return false;
+      // If task has subtasks with due dates or work dates, it's not inbox
+      if (t.subtasks && Array.isArray(t.subtasks)) {
+        for (var i = 0; i < t.subtasks.length; i++) {
+          if (t.subtasks[i].due_date || t.subtasks[i].work_start) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function filterToday() {
+    var today = dateStr(new Date());
+    return tasks.filter(function (t) {
+      if (t.status === 'DONE') return false;
+      if (t.due_date === today) return true;
+      if (t.open_date === today) return true;
+      if (t.work_start) {
+        var workLocal = dateStr(new Date(t.work_start));
+        if (workLocal === today) return true;
+      }
+      // Check subtasks
+      if (t.subtasks && Array.isArray(t.subtasks)) {
+        for (var i = 0; i < t.subtasks.length; i++) {
+          var s = t.subtasks[i];
+          if (s.status !== 'DONE') {
+            if (s.due_date === today) return true;
+            if (s.work_start && dateStr(new Date(s.work_start)) === today) return true;
+          }
+        }
+      }
+      return false;
+    });
+  }
+
+  function filterDone() {
+    return tasks.filter(function (t) { return t.status === 'DONE'; });
+  }
+
+  /* ── Render helpers ── */
+  function renderList(container, list, emptyMsg) {
+    if (!list.length) { renderEmpty(container, emptyMsg); return; }
+    for (var i = 0; i < list.length; i++) container.appendChild(buildTaskEl(list[i]));
+  }
+
+  function renderUpcoming(container) {
+    var upcoming = tasks.filter(function (t) {
+      return t.status !== 'DONE' && (t.due_date || t.work_start || hasSubtaskWithDate(t));
+    });
+    if (!upcoming.length) { renderEmpty(container, 'No upcoming deadlines'); return; }
+
+    function hasSubtaskWithDate(t) {
+      if (!t.subtasks || !Array.isArray(t.subtasks)) return false;
+      for (var i = 0; i < t.subtasks.length; i++) {
+        if (t.subtasks[i].status !== 'DONE' && (t.subtasks[i].due_date || t.subtasks[i].work_start)) return true;
+      }
+      return false;
+    }
+
+    function getTaskLocalDate(t) {
+      if (t.due_date) return t.due_date;
+      if (t.work_start) return dateStr(new Date(t.work_start));
+      if (t.subtasks && Array.isArray(t.subtasks)) {
+        for (var i = 0; i < t.subtasks.length; i++) {
+          var s = t.subtasks[i];
+          if (s.status !== 'DONE') {
+            if (s.due_date) return s.due_date;
+            if (s.work_start) return dateStr(new Date(s.work_start));
+          }
+        }
+      }
+      return '';
+    }
+
+    upcoming.sort(function (a, b) {
+      var dA = getTaskLocalDate(a);
+      var dB = getTaskLocalDate(b);
+      return dA.localeCompare(dB);
+    });
+
+    var groups = groupBy(upcoming, function (t) {
+      return getTaskLocalDate(t);
+    });
+    var keys = Object.keys(groups).sort();
+    for (var k = 0; k < keys.length; k++) {
+      container.appendChild(buildGroupHeader(formatDateHeader(keys[k])));
+      for (var j = 0; j < groups[keys[k]].length; j++) {
+        container.appendChild(buildTaskEl(groups[keys[k]][j]));
+      }
+    }
+  }
+
+  function renderCourses(container) {
+    var active = tasks.filter(function (t) { return t.status !== 'DONE'; });
+    if (!active.length) { renderEmpty(container, 'No active tasks'); return; }
+
+    var groups = groupBy(active, function (t) { return t.course || 'No Course'; });
+    var keys = Object.keys(groups).sort();
+    for (var k = 0; k < keys.length; k++) {
+      var courseName = keys[k];
+      var hdr = document.createElement('div');
+      hdr.className = 'group-header course-group-header';
+
+      var left = document.createElement('div');
+      left.className = 'course-header-left';
+      left.title = 'Click to edit course & colors';
+      left.addEventListener('click', (function(cn){
+        return function(e){
+          e.stopPropagation();
+          openCourseEdit(cn);
+        };
+      })(courseName));
+
+      var badge = document.createElement('span');
+      badge.className = 'course-badge';
+      badge.style.backgroundColor = courseColor(courseName);
+      badge.textContent = courseName;
+      left.appendChild(badge);
+
+      var cnt = document.createElement('span');
+      cnt.className = 'group-count';
+      cnt.textContent = groups[courseName].length + (groups[courseName].length === 1 ? ' task' : ' tasks');
+      left.appendChild(cnt);
+
+      hdr.appendChild(left);
+
+      // Edit Button on right
+      if (courseName !== 'No Course') {
+        var editBtn = document.createElement('button');
+        editBtn.className = 'course-edit-btn';
+        editBtn.type = 'button';
+        editBtn.title = 'Edit course & calendar colors';
+        editBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg><span>Edit</span>';
+        editBtn.addEventListener('click', (function(cn){
+          return function(e){
+            e.stopPropagation();
+            openCourseEdit(cn);
+          };
+        })(courseName));
+        hdr.appendChild(editBtn);
+      }
+
+      container.appendChild(hdr);
+      for (var j = 0; j < groups[courseName].length; j++) {
+        container.appendChild(buildTaskEl(groups[courseName][j]));
+      }
+    }
+  }
+
+  function renderEmpty(container, msg) {
+    var wrap = document.createElement('div');
+    wrap.className = 'empty-state';
+    var ico = document.createElement('div');
+    ico.className = 'empty-icon';
+    ico.textContent = '📋';
+    wrap.appendChild(ico);
+    var p = document.createElement('p');
+    p.textContent = msg;
+    wrap.appendChild(p);
+    container.appendChild(wrap);
+  }
+
+  function buildGroupHeader(text) {
+    var el = document.createElement('div');
+    el.className = 'group-header';
+    el.textContent = text;
+    return el;
+  }
+
+  /* ── Build a single task element (XSS-safe) ── */
+  function buildTaskEl(task) {
+    var el = document.createElement('div');
+    el.className = 'task-item' + (task.status === 'DONE' ? ' done' : '');
+    el.dataset.id = task.task_id;
+
+    // Checkbox
+    var cb = document.createElement('button');
+    cb.className = 'task-checkbox' + (task.status === 'DONE' ? ' checked' : '');
+    cb.setAttribute('aria-label', 'Toggle task');
+    cb.addEventListener('click', function (e) {
+      e.stopPropagation();
+      handleToggle(task.task_id);
+    });
+    el.appendChild(cb);
+
+    // Content wrapper
+    var content = document.createElement('div');
+    content.className = 'task-content';
+
+    // Title row
+    var titleRow = document.createElement('div');
+    titleRow.className = 'task-title-row';
+    var titleSpan = document.createElement('span');
+    titleSpan.className = 'task-title';
+    titleSpan.textContent = task.title;
+    titleRow.appendChild(titleSpan);
+
+    if (task.course) {
+      var badge = document.createElement('span');
+      badge.className = 'course-badge small';
+      badge.style.backgroundColor = courseColor(task.course);
+      badge.textContent = task.course;
+      titleRow.appendChild(badge);
+    }
+    content.appendChild(titleRow);
+
+    // Description snippet
+    if (task.description) {
+      var descSnippet = document.createElement('div');
+      descSnippet.className = 'task-desc-snippet';
+      descSnippet.textContent = task.description;
+      content.appendChild(descSnippet);
+    }
+
+    // Meta row
+    var meta = document.createElement('div');
+    meta.className = 'task-meta';
+    var today = dateStr(new Date());
+
+    if (task.open_date) {
+      var openPill = document.createElement('span');
+      openPill.className = 'meta-chip opens';
+      if (task.open_date === today) openPill.classList.add('today');
+      openPill.textContent = '📂 Opens ' + shortDate(task.open_date);
+      meta.appendChild(openPill);
+    }
+    if (task.due_date) {
+      var duePill = document.createElement('span');
+      duePill.className = 'meta-chip due';
+      if (task.status !== 'DONE' && task.due_date < today) duePill.classList.add('overdue');
+      else if (task.due_date === today) duePill.classList.add('today');
+      duePill.textContent = '📅 ' + shortDate(task.due_date);
+      meta.appendChild(duePill);
+    }
+    if (task.work_start) {
+      var workPill = document.createElement('span');
+      workPill.className = 'meta-chip work';
+      workPill.textContent = '⏰ ' + timeRange(task.work_start, task.work_end);
+      meta.appendChild(workPill);
+    }
+    if (task.reminder_mins !== undefined && task.reminder_mins !== null && String(task.reminder_mins).trim() !== '') {
+      var remPill = document.createElement('span');
+      remPill.className = 'meta-chip reminder';
+      remPill.textContent = '🔔 ' + reminderBadgeLabel(task.reminder_mins);
+      meta.appendChild(remPill);
+    }
+
+    var subtasks = task.subtasks || [];
+    if (subtasks.length > 0) {
+      var doneCount = subtasks.filter(function (s) { return s.status === 'DONE'; }).length;
+      var subBadge = document.createElement('span');
+      subBadge.className = 'meta-chip subtasks-badge';
+      subBadge.textContent = '☑ ' + doneCount + '/' + subtasks.length + ' subtasks';
+      meta.appendChild(subBadge);
+    }
+
+    if (meta.childNodes.length) content.appendChild(meta);
+
+    // Subtasks inline checklist preview
+    if (subtasks.length > 0) {
+      var previewContainer = document.createElement('div');
+      previewContainer.className = 'task-subtasks-preview';
+
+      for (var sIdx = 0; sIdx < subtasks.length; sIdx++) {
+        (function (sub) {
+          var sRow = document.createElement('div');
+          sRow.className = 'subtask-preview-item' + (sub.status === 'DONE' ? ' done' : '');
+
+          var sCb = document.createElement('button');
+          sCb.type = 'button';
+          sCb.className = 'subtask-mini-cb' + (sub.status === 'DONE' ? ' checked' : '');
+          sCb.setAttribute('aria-label', 'Toggle subtask');
+          sCb.addEventListener('click', function (e) {
+            e.stopPropagation();
+            handleToggleSubtask(task.task_id, sub.id);
+          });
+          sRow.appendChild(sCb);
+
+          var sTitle = document.createElement('span');
+          sTitle.className = 'subtask-preview-title';
+          sTitle.textContent = sub.title;
+          sRow.appendChild(sTitle);
+
+          var subDetails = [];
+          if (sub.due_date) subDetails.push('📅 ' + shortDate(sub.due_date));
+          if (sub.work_start) subDetails.push('⏰ ' + timeRange(sub.work_start, sub.work_end));
+          if (sub.reminder_mins !== undefined && sub.reminder_mins !== null && String(sub.reminder_mins).trim() !== '') {
+            subDetails.push('🔔 ' + reminderBadgeLabel(sub.reminder_mins));
+          }
+          if (subDetails.length > 0) {
+            var sMeta = document.createElement('span');
+            sMeta.className = 'subtask-preview-meta';
+            sMeta.textContent = subDetails.join(' · ');
+            sRow.appendChild(sMeta);
+          }
+
+          previewContainer.appendChild(sRow);
+        })(subtasks[sIdx]);
+      }
+
+      content.appendChild(previewContainer);
+    }
+
+    el.appendChild(content);
+
+    // Delete button
+    var del = document.createElement('button');
+    del.className = 'task-delete';
+    del.setAttribute('aria-label', 'Delete');
+    del.textContent = '×';
+    del.addEventListener('click', function (e) {
+      e.stopPropagation();
+      handleDelete(task.task_id);
+    });
+    el.appendChild(del);
+
+    // Click row → edit task
+    el.addEventListener('click', function () {
+      openEditSheet(task);
+    });
+
+    return el;
+  }
+
+  /* ═══════ CRUD — Optimistic UI ═══════ */
+  function handleToggle(taskId) {
+    var task = findTask(taskId);
+    if (!task) return;
+    var prev = task.status;
+    task.status = prev === 'DONE' ? 'PENDING' : 'DONE';
+    renderCurrentView();
+    showToast(task.status === 'DONE' ? 'Task completed ✓' : 'Task reopened', 'success');
+
+    google.script.run
+      .withSuccessHandler(function (updated) {
+        if (task.due_date && updated) updated.due_date = task.due_date;
+        replaceTask(taskId, updated);
+        renderCurrentView();
+      })
+      .withFailureHandler(function (err) {
+        task.status = prev;
+        renderCurrentView();
+        showToast('Toggle failed: ' + err.message, 'error');
+      })
+      .toggleTaskStatus(taskId);
+  }
+
+  function handleToggleSubtask(taskId, subtaskId) {
+    var task = findTask(taskId);
+    if (!task || !task.subtasks) return;
+    var sub = null;
+    for (var i = 0; i < task.subtasks.length; i++) {
+      if (task.subtasks[i].id === subtaskId) { sub = task.subtasks[i]; break; }
+    }
+    if (!sub) return;
+
+    var prev = sub.status;
+    sub.status = prev === 'DONE' ? 'PENDING' : 'DONE';
+    renderCurrentView();
+    showToast(sub.status === 'DONE' ? 'Subtask completed ✓' : 'Subtask reopened', 'success');
+
+    google.script.run
+      .withSuccessHandler(function (updated) {
+        if (task.due_date && updated) updated.due_date = task.due_date;
+        replaceTask(taskId, updated);
+        renderCurrentView();
+      })
+      .withFailureHandler(function (err) {
+        sub.status = prev;
+        renderCurrentView();
+        showToast('Toggle subtask failed: ' + err.message, 'error');
+      })
+      .toggleSubtaskStatus(taskId, subtaskId);
+  }
+
+  function handleDelete(taskId) {
+    if (!confirm('Delete this task permanently?')) return;
+    var idx = taskIndex(taskId);
+    if (idx < 0) return;
+    var removed = tasks.splice(idx, 1)[0];
+    renderCurrentView();
+    showToast('Task deleted', 'success');
+
+    google.script.run
+      .withSuccessHandler(function () {})
+      .withFailureHandler(function (err) {
+        tasks.splice(idx, 0, removed);
+        renderCurrentView();
+        showToast('Delete failed: ' + err.message, 'error');
+      })
+      .deleteTask(taskId);
+  }
+
+  function handleSave() {
+    var payload = readForm();
+    if (!payload.title) { showToast('Title is required', 'error'); return; }
+
+    var isNew = !payload.task_id;
+    if (isNew) {
+      payload.task_id = tmpId();
+      payload.status = 'PENDING';
+      payload.created_at = new Date().toISOString();
+      tasks.push(payload);
+    } else {
+      var idx = taskIndex(payload.task_id);
+      if (idx >= 0) tasks[idx] = mergeObj(tasks[idx], payload);
+    }
+
+    closeSheet();
+    renderCurrentView();
+    showToast(isNew ? 'Task added' : 'Task updated', 'success');
+
+    google.script.run
+      .withSuccessHandler(function (saved) {
+        if (payload.due_date && saved) {
+          saved.due_date = payload.due_date;
+        }
+        if (payload.open_date && saved) {
+          saved.open_date = payload.open_date;
+        }
+        replaceTask(payload.task_id, saved);
+        renderCurrentView();
+      })
+      .withFailureHandler(function (err) {
+        if (isNew) tasks = tasks.filter(function (t) { return t.task_id !== payload.task_id; });
+        renderCurrentView();
+        showToast('Save failed: ' + err.message, 'error');
+      })
+      .upsertTask(payload);
+  }
+
+  /* ═══════ FAB & Bottom Sheet ═══════ */
+  function setupFAB() {
+    document.getElementById('fab-add').addEventListener('click', openAddSheet);
+  }
+
+  function setupBottomSheet() {
+    document.getElementById('sheet-overlay').addEventListener('click', closeSheet);
+    document.getElementById('btn-cancel').addEventListener('click', closeSheet);
+    document.getElementById('btn-save').addEventListener('click', handleSave);
+  }
+
+  function openAddSheet() {
+    editingTaskId = null;
+    clearForm();
+    showSheet();
+    setTimeout(function () { document.getElementById('quick-add-input').focus(); }, 350);
+  }
+
+  function openEditSheet(task) {
+    editingTaskId = task.task_id;
+    fillForm(task);
+    showSheet();
+  }
+
+  function showSheet() {
+    document.getElementById('sheet-overlay').classList.add('visible');
+    document.getElementById('bottom-sheet').classList.add('visible');
+    document.body.classList.add('sheet-open');
+  }
+
+  function closeSheet() {
+    document.getElementById('sheet-overlay').classList.remove('visible');
+    document.getElementById('bottom-sheet').classList.remove('visible');
+    document.body.classList.remove('sheet-open');
+    var courseDropdown = document.getElementById('course-autocomplete-dropdown');
+    if (courseDropdown) courseDropdown.classList.remove('visible');
+    editingTaskId = null;
+  }
+
+  /* ═══════ Course Edit Manager ═══════ */
+  var currentEditingCourse = null;
+  var selectedMainCourseColor = '#7986CB';
+
+  function setupCourseEditUI() {
+    var overlay = document.getElementById('course-sheet-overlay');
+    var btnCancel = document.getElementById('btn-course-cancel');
+    var btnSave = document.getElementById('btn-course-save');
+    var customInput = document.getElementById('course-custom-color');
+
+    if (overlay) overlay.addEventListener('click', closeCourseEdit);
+    if (btnCancel) btnCancel.addEventListener('click', closeCourseEdit);
+    if (btnSave) btnSave.addEventListener('click', saveCourseEdit);
+
+    if (customInput) {
+      customInput.addEventListener('input', function (e) {
+        selectMainCourseColor(e.target.value, false);
+      });
+    }
+
+    // Populate calendar color dropdowns
+    populateCalColorSelect('course-open-color', 'preview-open-color');
+    populateCalColorSelect('course-due-color',  'preview-due-color');
+    populateCalColorSelect('course-work-color', 'preview-work-color');
+  }
+
+  function populateCalColorSelect(selectId, previewId) {
+    var sel = document.getElementById(selectId);
+    var prev = document.getElementById(previewId);
+    if (!sel) return;
+    sel.innerHTML = '';
+
+    var defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = 'Same as Course Color';
+    sel.appendChild(defOpt);
+
+    GCAL_COLORS.forEach(function (c) {
+      var opt = document.createElement('option');
+      opt.value = c.hex;
+      opt.textContent = c.name;
+      sel.appendChild(opt);
+    });
+
+    sel.addEventListener('change', function () {
+      updateCalColorPreview(sel, prev);
+    });
+  }
+
+  function updateCalColorPreview(sel, prev) {
+    if (!prev || !sel) return;
+    var val = sel.value;
+    if (val) {
+      prev.style.backgroundColor = val;
+    } else {
+      prev.style.backgroundColor = selectedMainCourseColor;
+    }
+  }
+
+  function openCourseEdit(courseName) {
+    currentEditingCourse = courseName;
+    var titleEl = document.getElementById('course-sheet-title');
+    if (titleEl) titleEl.textContent = 'Edit Course: ' + courseName;
+    var nameInput = document.getElementById('course-name-input');
+    if (nameInput) nameInput.value = courseName;
+
+    var conf = courseSettings[courseName] || {};
+    var currentColor = conf.color || courseColor(courseName);
+
+    buildMainColorPalette(currentColor);
+    selectMainCourseColor(currentColor, true);
+
+    var selOpen = document.getElementById('course-open-color');
+    var selDue  = document.getElementById('course-due-color');
+    var selWork = document.getElementById('course-work-color');
+
+    if (selOpen) selOpen.value = conf.openColor || '';
+    if (selDue)  selDue.value  = conf.dueColor  || '';
+    if (selWork) selWork.value = conf.workColor || '';
+
+    updateCalColorPreview(selOpen, document.getElementById('preview-open-color'));
+    updateCalColorPreview(selDue,  document.getElementById('preview-due-color'));
+    updateCalColorPreview(selWork, document.getElementById('preview-work-color'));
+
+    document.getElementById('course-sheet-overlay').classList.add('visible');
+    document.getElementById('course-sheet').classList.add('visible');
+    document.body.classList.add('sheet-open');
+  }
+
+  function closeCourseEdit() {
+    var overlay = document.getElementById('course-sheet-overlay');
+    var sheet = document.getElementById('course-sheet');
+    if (overlay) overlay.classList.remove('visible');
+    if (sheet) sheet.classList.remove('visible');
+    document.body.classList.remove('sheet-open');
+    currentEditingCourse = null;
+  }
+
+  function buildMainColorPalette(activeColor) {
+    var container = document.getElementById('course-main-palette');
+    if (!container) return;
+    container.innerHTML = '';
+
+    GCAL_COLORS.forEach(function (c) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'color-swatch-btn';
+      btn.style.backgroundColor = c.hex;
+      btn.dataset.hex = c.hex;
+      btn.title = c.name;
+      if (c.hex.toLowerCase() === (activeColor || '').toLowerCase()) {
+        btn.classList.add('selected');
+      }
+      btn.addEventListener('click', function () {
+        selectMainCourseColor(c.hex, true);
+      });
+      container.appendChild(btn);
+    });
+  }
+
+  function selectMainCourseColor(hex, updateCustomInput) {
+    selectedMainCourseColor = hex;
+    var customInput = document.getElementById('course-custom-color');
+    if (updateCustomInput && customInput) {
+      customInput.value = hex;
+    }
+
+    var swatches = document.querySelectorAll('.color-swatch-btn');
+    for (var i = 0; i < swatches.length; i++) {
+      if (swatches[i].dataset.hex.toLowerCase() === hex.toLowerCase()) {
+        swatches[i].classList.add('selected');
+      } else {
+        swatches[i].classList.remove('selected');
+      }
+    }
+
+    var selOpen = document.getElementById('course-open-color');
+    var selDue  = document.getElementById('course-due-color');
+    var selWork = document.getElementById('course-work-color');
+    updateCalColorPreview(selOpen, document.getElementById('preview-open-color'));
+    updateCalColorPreview(selDue,  document.getElementById('preview-due-color'));
+    updateCalColorPreview(selWork, document.getElementById('preview-work-color'));
+  }
+
+  function saveCourseEdit() {
+    if (!currentEditingCourse) return;
+    var oldName = currentEditingCourse;
+    var newName = document.getElementById('course-name-input').value.trim();
+    if (!newName) {
+      showToast('Course name is required', 'error');
+      return;
+    }
+
+    var openColor = document.getElementById('course-open-color').value;
+    var dueColor  = document.getElementById('course-due-color').value;
+    var workColor = document.getElementById('course-work-color').value;
+
+    var conf = {
+      color: selectedMainCourseColor,
+      openColor: openColor,
+      dueColor: dueColor,
+      workColor: workColor
+    };
+
+    if (oldName !== newName) {
+      delete courseSettings[oldName];
+    }
+    courseSettings[newName] = conf;
+
+    for (var i = 0; i < tasks.length; i++) {
+      if (tasks[i].course === oldName) {
+        tasks[i].course = newName;
+        tasks[i].course_color = selectedMainCourseColor;
+      }
+    }
+
+    closeCourseEdit();
+    renderCurrentView();
+    showToast('Course updated & calendar synced', 'success');
+
+    google.script.run
+      .withSuccessHandler(function (res) {
+        if (res && res.tasks) tasks = res.tasks;
+        if (res && res.courseSettings) courseSettings = res.courseSettings;
+        renderCurrentView();
+      })
+      .withFailureHandler(function (err) {
+        showToast('Save failed: ' + err.message, 'error');
+      })
+      .saveCourseSettings(oldName, newName, conf);
+  }
+
+  function clearForm() {
+    document.getElementById('quick-add-input').value = '';
+    document.getElementById('field-title').value = '';
+    document.getElementById('field-description').value = '';
+    document.getElementById('field-course').value = '';
+    document.getElementById('field-opens').value = '';
+    document.getElementById('field-due').value = '';
+    document.getElementById('field-work-start').value = '';
+    document.getElementById('field-work-end').value = '';
+    clearChips();
+    var courseDropdown = document.getElementById('course-autocomplete-dropdown');
+    if (courseDropdown) courseDropdown.classList.remove('visible');
+    currentFormNotifications = [];
+    renderFormNotifications();
+    currentFormSubtasks = [];
+    renderFormSubtasks();
+  }
+
+  function fillForm(t) {
+    document.getElementById('quick-add-input').value = '';
+    document.getElementById('field-title').value = t.title || '';
+    document.getElementById('field-description').value = t.description || '';
+    document.getElementById('field-course').value = t.course || '';
+    document.getElementById('field-opens').value = t.open_date || '';
+    document.getElementById('field-due').value = t.due_date || '';
+    document.getElementById('field-work-start').value = t.work_start ? toLocalDT(t.work_start) : '';
+    document.getElementById('field-work-end').value   = t.work_end   ? toLocalDT(t.work_end) : '';
+    clearChips();
+
+    currentFormNotifications = minsStringToNotifications(t.reminder_mins);
+    renderFormNotifications();
+
+    // Deep clone subtasks
+    currentFormSubtasks = (t.subtasks && Array.isArray(t.subtasks))
+      ? t.subtasks.map(function (s) {
+          return {
+            id:            s.id || tmpId(),
+            title:         s.title || '',
+            status:        s.status || 'PENDING',
+            due_date:      s.due_date || '',
+            work_start:    s.work_start || '',
+            work_end:      s.work_end || '',
+            reminder_mins: (s.reminder_mins !== undefined && s.reminder_mins !== null) ? String(s.reminder_mins) : '',
+            due_event_id:  s.due_event_id || '',
+            work_event_id: s.work_event_id || ''
+          };
+        })
+      : [];
+
+    renderFormSubtasks();
+  }
+
+  function readForm() {
+    syncNotificationsFromDOM();
+    syncSubtasksFromDOM();
+    var validSubtasks = currentFormSubtasks.filter(function (s) {
+      return s.title && s.title.trim();
+    });
+
+    var ws = document.getElementById('field-work-start').value;
+    var we = document.getElementById('field-work-end').value;
+
+    return {
+      task_id:       editingTaskId || '',
+      title:         document.getElementById('field-title').value.trim(),
+      description:   document.getElementById('field-description').value.trim(),
+      course:        document.getElementById('field-course').value.trim(),
+      open_date:     document.getElementById('field-opens').value ? document.getElementById('field-opens').value.trim() : '',
+      due_date:      document.getElementById('field-due').value ? document.getElementById('field-due').value.trim() : '',
+      reminder_mins: notificationsToMinsString(currentFormNotifications),
+      work_start:    ws ? new Date(ws).toISOString() : '',
+      work_end:      we ? new Date(we).toISOString() : '',
+      subtasks:      validSubtasks,
+      status:        editingTaskId ? (findTask(editingTaskId) || {}).status || 'PENDING' : 'PENDING',
+      created_at:    editingTaskId ? (findTask(editingTaskId) || {}).created_at || '' : ''
+    };
+  }
+
+  /* ═══════ Subtasks Form Manager ═══════ */
+  function setupSubtasksUI() {
+    var btn = document.getElementById('btn-add-subtask');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        syncSubtasksFromDOM();
+        currentFormSubtasks.push({
+          id: tmpId(),
+          title: '',
+          status: 'PENDING',
+          due_date: '',
+          work_start: '',
+          work_end: '',
+          reminder_mins: '',
+          due_event_id: '',
+          work_event_id: ''
+        });
+        renderFormSubtasks();
+
+        // Focus the new subtask title input
+        var list = document.getElementById('subtasks-list');
+        var inputs = list.querySelectorAll('.subtask-form-input');
+        if (inputs.length > 0) {
+          inputs[inputs.length - 1].focus();
+        }
+      });
+    }
+  }
+
+  function syncSubtasksFromDOM() {
+    var items = document.querySelectorAll('#subtasks-list .subtask-form-item');
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var id = item.dataset.id;
+      var sub = null;
+      for (var j = 0; j < currentFormSubtasks.length; j++) {
+        if (currentFormSubtasks[j].id === id) { sub = currentFormSubtasks[j]; break; }
+      }
+      if (!sub) continue;
+
+      var titleInput = item.querySelector('.subtask-form-input');
+      if (titleInput) sub.title = titleInput.value.trim();
+
+      var dueInput = item.querySelector('.subtask-field-due');
+      if (dueInput) sub.due_date = dueInput.value.trim();
+
+      var remSelect = item.querySelector('.subtask-field-reminder');
+      if (remSelect) {
+        if (remSelect.value === 'custom') {
+          var valInput = item.querySelector('.subtask-custom-rem-val');
+          var unitSelect = item.querySelector('.subtask-custom-rem-unit');
+          var n = parseInt(valInput ? valInput.value : 15, 10) || 15;
+          var u = unitSelect ? unitSelect.value : 'm';
+          sub.reminder_mins = String(notificationToMins({ num: n, unit: u }));
+        } else {
+          sub.reminder_mins = remSelect.value;
+        }
+      }
+
+      var wsInput = item.querySelector('.subtask-field-work-start');
+      if (wsInput) sub.work_start = wsInput.value ? new Date(wsInput.value).toISOString() : '';
+
+      var weInput = item.querySelector('.subtask-field-work-end');
+      if (weInput) sub.work_end = weInput.value ? new Date(weInput.value).toISOString() : '';
+    }
+  }
+
+  function renderFormSubtasks() {
+    var listEl = document.getElementById('subtasks-list');
+    var countEl = document.getElementById('subtasks-count');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+
+    if (currentFormSubtasks.length === 0) {
+      if (countEl) countEl.textContent = '';
+      return;
+    }
+
+    var doneCount = currentFormSubtasks.filter(function (s) { return s.status === 'DONE'; }).length;
+    if (countEl) countEl.textContent = '(' + doneCount + '/' + currentFormSubtasks.length + ')';
+
+    for (var i = 0; i < currentFormSubtasks.length; i++) {
+      (function (sub) {
+        var item = document.createElement('div');
+        item.className = 'subtask-form-item';
+        item.dataset.id = sub.id;
+
+        // Main line
+        var main = document.createElement('div');
+        main.className = 'subtask-form-main';
+
+        var cb = document.createElement('button');
+        cb.type = 'button';
+        cb.className = 'subtask-form-cb' + (sub.status === 'DONE' ? ' checked' : '');
+        cb.setAttribute('aria-label', 'Toggle subtask completion');
+        cb.addEventListener('click', function () {
+          sub.status = sub.status === 'DONE' ? 'PENDING' : 'DONE';
+          cb.className = 'subtask-form-cb' + (sub.status === 'DONE' ? ' checked' : '');
+          var dc = currentFormSubtasks.filter(function (s) { return s.status === 'DONE'; }).length;
+          if (countEl) countEl.textContent = '(' + dc + '/' + currentFormSubtasks.length + ')';
+        });
+        main.appendChild(cb);
+
+        var titleInp = document.createElement('input');
+        titleInp.type = 'text';
+        titleInp.className = 'subtask-form-input';
+        titleInp.placeholder = 'Subtask title…';
+        titleInp.value = sub.title || '';
+        titleInp.addEventListener('input', function () {
+          sub.title = titleInp.value;
+        });
+        main.appendChild(titleInp);
+
+        // Has extra fields already configured?
+        var hasDetails = Boolean(sub.due_date || sub.work_start || (sub.reminder_mins !== undefined && sub.reminder_mins !== null && String(sub.reminder_mins).trim() !== ''));
+
+        var optBtn = document.createElement('button');
+        optBtn.type = 'button';
+        optBtn.className = 'subtask-btn-options';
+        optBtn.title = 'Add schedule, due date, or reminder';
+        optBtn.textContent = '⏱️';
+        main.appendChild(optBtn);
+
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'subtask-btn-del';
+        delBtn.title = 'Delete subtask';
+        delBtn.textContent = '×';
+        delBtn.addEventListener('click', function () {
+          syncSubtasksFromDOM();
+          currentFormSubtasks = currentFormSubtasks.filter(function (s) { return s.id !== sub.id; });
+          renderFormSubtasks();
+        });
+        main.appendChild(delBtn);
+
+        item.appendChild(main);
+
+        // Extra details collapsible container
+        var extra = document.createElement('div');
+        extra.className = 'subtask-extra-fields';
+        extra.style.display = hasDetails ? 'flex' : 'none';
+
+        // Row 1: Due date & Reminder
+        var row1 = document.createElement('div');
+        row1.className = 'subtask-extra-row';
+
+        var dueWrap = document.createElement('div');
+        dueWrap.className = 'flex-1';
+        var dueLabel = document.createElement('label');
+        dueLabel.style.cssText = 'display:block; font-size:10px; font-weight:600; color:var(--text-sec); text-transform:uppercase; margin-bottom:2px;';
+        dueLabel.textContent = 'Due Date';
+        var dueInp = document.createElement('input');
+        dueInp.type = 'date';
+        dueInp.className = 'subtask-input-sm subtask-field-due';
+        dueInp.value = sub.due_date || '';
+        dueInp.addEventListener('change', function () { sub.due_date = dueInp.value; });
+        dueWrap.appendChild(dueLabel);
+        dueWrap.appendChild(dueInp);
+        row1.appendChild(dueWrap);
+
+        var remWrap = document.createElement('div');
+        remWrap.className = 'flex-1';
+        var remLabel = document.createElement('label');
+        remLabel.style.cssText = 'display:block; font-size:10px; font-weight:600; color:var(--text-sec); text-transform:uppercase; margin-bottom:2px;';
+        remLabel.textContent = 'Reminder';
+
+        var notifObj = minsToNotification(sub.reminder_mins || '');
+        var isPreset = ['0', '10', '30', '60', '120', '1440', ''].indexOf(String(sub.reminder_mins || '')) >= 0;
+        var remPreset = isPreset ? String(sub.reminder_mins || '') : 'custom';
+
+        var remSel = document.createElement('select');
+        remSel.className = 'subtask-input-sm subtask-field-reminder';
+        remSel.innerHTML = '<option value="">No reminder</option>' +
+                           '<option value="0">At time of event</option>' +
+                           '<option value="10">10m before</option>' +
+                           '<option value="30">30m before</option>' +
+                           '<option value="60">1h before</option>' +
+                           '<option value="120">2h before</option>' +
+                           '<option value="1440">1d before</option>' +
+                           '<option value="custom">Custom…</option>';
+        remSel.value = remPreset;
+
+        var subCustomRemWrap = document.createElement('div');
+        subCustomRemWrap.className = 'custom-reminder-row';
+        subCustomRemWrap.style.display = remPreset === 'custom' ? 'flex' : 'none';
+
+        var subCustomVal = document.createElement('input');
+        subCustomVal.type = 'number';
+        subCustomVal.className = 'subtask-input-sm custom-rem-num subtask-custom-rem-val';
+        subCustomVal.min = '1';
+        subCustomVal.max = '40320';
+        subCustomVal.value = notifObj.num || 15;
+
+        var subCustomUnit = document.createElement('select');
+        subCustomUnit.className = 'subtask-input-sm custom-rem-unit subtask-custom-rem-unit';
+        subCustomUnit.innerHTML = '<option value="m">mins</option><option value="h">hours</option><option value="d">days</option>';
+        subCustomUnit.value = (notifObj.unit && notifObj.unit !== '0') ? notifObj.unit : 'm';
+
+        subCustomRemWrap.appendChild(subCustomVal);
+        subCustomRemWrap.appendChild(subCustomUnit);
+
+        remSel.addEventListener('change', function () {
+          subCustomRemWrap.style.display = remSel.value === 'custom' ? 'flex' : 'none';
+        });
+
+        remWrap.appendChild(remLabel);
+        remWrap.appendChild(remSel);
+        remWrap.appendChild(subCustomRemWrap);
+        row1.appendChild(remWrap);
+
+        extra.appendChild(row1);
+
+        // Row 2: Work Start & Work End
+        var row2 = document.createElement('div');
+        row2.className = 'subtask-extra-row';
+
+        var wsWrap = document.createElement('div');
+        wsWrap.className = 'flex-1';
+        var wsLabel = document.createElement('label');
+        wsLabel.style.cssText = 'display:block; font-size:10px; font-weight:600; color:var(--text-sec); text-transform:uppercase; margin-bottom:2px;';
+        wsLabel.textContent = 'Work Start';
+        var wsInp = document.createElement('input');
+        wsInp.type = 'datetime-local';
+        wsInp.className = 'subtask-input-sm subtask-field-work-start';
+        wsInp.value = sub.work_start ? toLocalDT(sub.work_start) : '';
+        wsInp.addEventListener('change', function () {
+          sub.work_start = wsInp.value ? new Date(wsInp.value).toISOString() : '';
+        });
+        wsWrap.appendChild(wsLabel);
+        wsWrap.appendChild(wsInp);
+        row2.appendChild(wsWrap);
+
+        var weWrap = document.createElement('div');
+        weWrap.className = 'flex-1';
+        var weLabel = document.createElement('label');
+        weLabel.style.cssText = 'display:block; font-size:10px; font-weight:600; color:var(--text-sec); text-transform:uppercase; margin-bottom:2px;';
+        weLabel.textContent = 'Work End';
+        var weInp = document.createElement('input');
+        weInp.type = 'datetime-local';
+        weInp.className = 'subtask-input-sm subtask-field-work-end';
+        weInp.value = sub.work_end ? toLocalDT(sub.work_end) : '';
+        weInp.addEventListener('change', function () {
+          sub.work_end = weInp.value ? new Date(weInp.value).toISOString() : '';
+        });
+        weWrap.appendChild(weLabel);
+        weWrap.appendChild(weInp);
+        row2.appendChild(weWrap);
+
+        extra.appendChild(row2);
+
+        // Wire optBtn to toggle extra section
+        optBtn.addEventListener('click', function () {
+          var isHidden = extra.style.display === 'none';
+          extra.style.display = isHidden ? 'flex' : 'none';
+        });
+
+        item.appendChild(extra);
+        listEl.appendChild(item);
+      })(currentFormSubtasks[i]);
+    }
+  }
+
+  /* ═══════ Course Autocomplete ═══════ */
+  function getExistingCourses() {
+    var counts = {};
+    var list = [];
+    for (var i = 0; i < tasks.length; i++) {
+      var c = (tasks[i].course || '').trim();
+      if (!c) continue;
+      if (!counts[c]) {
+        counts[c] = 0;
+        list.push(c);
+      }
+      counts[c]++;
+    }
+    list.sort(function (a, b) {
+      if (counts[b] !== counts[a]) return counts[b] - counts[a];
+      return a.localeCompare(b);
+    });
+    return { courses: list, counts: counts };
+  }
+
+  function setupCourseAutocomplete() {
+    var input = document.getElementById('field-course');
+    var dropdown = document.getElementById('course-autocomplete-dropdown');
+    if (!input || !dropdown) return;
+
+    var activeIndex = -1;
+
+    function renderDropdown(filterText) {
+      var data = getExistingCourses();
+      var courses = data.courses;
+      var counts = data.counts;
+      var q = (filterText || '').trim().toLowerCase();
+
+      var matches = courses.filter(function (c) {
+        return !q || c.toLowerCase().indexOf(q) >= 0;
+      });
+
+      dropdown.innerHTML = '';
+      activeIndex = -1;
+
+      if (matches.length === 0) {
+        dropdown.classList.remove('visible');
+        return;
+      }
+
+      for (var i = 0; i < matches.length; i++) {
+        (function (courseName, idx) {
+          var item = document.createElement('div');
+          item.className = 'course-autocomplete-item';
+          item.dataset.index = idx;
+
+          var dot = document.createElement('span');
+          dot.className = 'course-autocomplete-dot';
+          dot.style.backgroundColor = courseColor(courseName);
+          item.appendChild(dot);
+
+          var nameSpan = document.createElement('span');
+          nameSpan.className = 'course-autocomplete-name';
+          nameSpan.textContent = courseName;
+          item.appendChild(nameSpan);
+
+          var cntSpan = document.createElement('span');
+          cntSpan.className = 'course-autocomplete-count';
+          cntSpan.textContent = counts[courseName] + (counts[courseName] === 1 ? ' task' : ' tasks');
+          item.appendChild(cntSpan);
+
+          // Use pointerdown so selection occurs before input blur
+          item.addEventListener('pointerdown', function (e) {
+            e.preventDefault();
+            selectCourse(courseName);
+          });
+
+          dropdown.appendChild(item);
+        })(matches[i], i);
+      }
+
+      dropdown.classList.add('visible');
+    }
+
+    function selectCourse(name) {
+      input.value = name;
+      dropdown.classList.remove('visible');
+      activeIndex = -1;
+      try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
+    }
+
+    input.addEventListener('focus', function () {
+      renderDropdown(input.value);
+    });
+
+    input.addEventListener('click', function () {
+      renderDropdown(input.value);
+    });
+
+    input.addEventListener('input', function () {
+      renderDropdown(input.value);
+    });
+
+    input.addEventListener('keydown', function (e) {
+      var items = dropdown.querySelectorAll('.course-autocomplete-item');
+      if (!dropdown.classList.contains('visible') || items.length === 0) return;
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeIndex = (activeIndex + 1) % items.length;
+        updateActive(items);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeIndex = (activeIndex - 1 + items.length) % items.length;
+        updateActive(items);
+      } else if (e.key === 'Enter') {
+        if (activeIndex >= 0 && activeIndex < items.length) {
+          e.preventDefault();
+          var selName = items[activeIndex].querySelector('.course-autocomplete-name').textContent;
+          selectCourse(selName);
+        }
+      } else if (e.key === 'Escape') {
+        dropdown.classList.remove('visible');
+      }
+    });
+
+    function updateActive(items) {
+      for (var i = 0; i < items.length; i++) {
+        if (i === activeIndex) {
+          items[i].classList.add('active');
+          items[i].scrollIntoView({ block: 'nearest' });
+        } else {
+          items[i].classList.remove('active');
+        }
+      }
+    }
+
+    document.addEventListener('pointerdown', function (e) {
+      if (!input.contains(e.target) && !dropdown.contains(e.target)) {
+        dropdown.classList.remove('visible');
+        activeIndex = -1;
+      }
+    });
+  }
+
+  /* ═══════ Notifications Manager (Google Calendar style) ═══════ */
+  function minsToNotification(m) {
+    m = parseInt(m, 10);
+    if (isNaN(m) || m < 0) return { num: 1, unit: 'd' };
+    if (m === 0) return { num: 0, unit: '0' };
+    if (m % 10080 === 0) return { num: m / 10080, unit: 'w' };
+    if (m % 1440 === 0) return { num: m / 1440, unit: 'd' };
+    if (m % 60 === 0) return { num: m / 60, unit: 'h' };
+    return { num: m, unit: 'm' };
+  }
+
+  function notificationToMins(item) {
+    if (item.unit === '0') return 0;
+    var n = parseInt(item.num, 10);
+    if (isNaN(n) || n < 0) n = 1;
+    if (item.unit === 'w') return n * 10080;
+    if (item.unit === 'd') return n * 1440;
+    if (item.unit === 'h') return n * 60;
+    return n;
+  }
+
+  function minsStringToNotifications(reminderMins) {
+    if (reminderMins === undefined || reminderMins === null || reminderMins === '') return [];
+    var parts = Array.isArray(reminderMins) ? reminderMins : String(reminderMins).split(',');
+    var list = [];
+    for (var i = 0; i < parts.length; i++) {
+      var s = String(parts[i]).trim();
+      if (s !== '') {
+        list.push(minsToNotification(s));
+      }
+    }
+    return list;
+  }
+
+  function notificationsToMinsString(notifs) {
+    if (!notifs || !notifs.length) return '';
+    var set = [];
+    for (var i = 0; i < notifs.length; i++) {
+      var m = notificationToMins(notifs[i]);
+      if (set.indexOf(m) === -1) set.push(m);
+    }
+    set.sort(function (a, b) { return b - a; });
+    return set.join(',');
+  }
+
+  function setupNotificationsUI() {
+    var btn = document.getElementById('btn-add-notification');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        syncNotificationsFromDOM();
+        var defaultNotif = currentFormNotifications.length === 0 ? { num: 1, unit: 'd' } : { num: 30, unit: 'm' };
+        currentFormNotifications.push(defaultNotif);
+        renderFormNotifications();
+      });
+    }
+  }
+
+  function syncNotificationsFromDOM() {
+    var rows = document.querySelectorAll('#notifications-list .notification-item-row');
+    for (var i = 0; i < rows.length; i++) {
+      if (i >= currentFormNotifications.length) break;
+      var row = rows[i];
+      var numInp = row.querySelector('.notif-input-num');
+      var unitSel = row.querySelector('.notif-select-unit');
+      if (numInp && unitSel) {
+        currentFormNotifications[i].num = parseInt(numInp.value, 10) || 0;
+        currentFormNotifications[i].unit = unitSel.value;
+      }
+    }
+  }
+
+  function renderFormNotifications() {
+    var list = document.getElementById('notifications-list');
+    if (!list) return;
+    list.innerHTML = '';
+
+    if (currentFormNotifications.length === 0) {
+      var hint = document.createElement('div');
+      hint.className = 'notifications-empty-hint';
+      hint.textContent = 'No notifications set. Tap + Add notification to get reminders.';
+      list.appendChild(hint);
+      return;
+    }
+
+    for (var i = 0; i < currentFormNotifications.length; i++) {
+      (function (idx) {
+        var notif = currentFormNotifications[idx];
+        var row = document.createElement('div');
+        row.className = 'notification-item-row';
+
+        // Pill: "Notification"
+        var tag = document.createElement('div');
+        tag.className = 'notif-type-tag';
+        tag.textContent = 'Notification';
+        row.appendChild(tag);
+
+        // Number input
+        var numInp = document.createElement('input');
+        numInp.type = 'number';
+        numInp.className = 'form-input notif-input-num';
+        numInp.min = '0';
+        numInp.max = '40320';
+        numInp.value = notif.num !== undefined ? notif.num : 1;
+        numInp.style.display = notif.unit === '0' ? 'none' : 'block';
+        numInp.addEventListener('input', function () {
+          notif.num = parseInt(numInp.value, 10) || 0;
+        });
+        row.appendChild(numInp);
+
+        // Unit selector
+        var unitSel = document.createElement('select');
+        unitSel.className = 'form-input notif-select-unit';
+        unitSel.innerHTML = '<option value="0">at time of event</option>' +
+                            '<option value="m">minutes</option>' +
+                            '<option value="h">hours</option>' +
+                            '<option value="d">days</option>' +
+                            '<option value="w">weeks</option>';
+        unitSel.value = notif.unit || 'd';
+
+        // "before" text
+        var beforeText = document.createElement('span');
+        beforeText.className = 'notif-before-text';
+        beforeText.textContent = 'before';
+        beforeText.style.display = notif.unit === '0' ? 'none' : 'inline';
+
+        unitSel.addEventListener('change', function () {
+          notif.unit = unitSel.value;
+          var isAtTime = notif.unit === '0';
+          numInp.style.display = isAtTime ? 'none' : 'block';
+          beforeText.style.display = isAtTime ? 'none' : 'inline';
+        });
+        row.appendChild(unitSel);
+        row.appendChild(beforeText);
+
+        // Delete button
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'notif-btn-del';
+        delBtn.textContent = '×';
+        delBtn.title = 'Remove notification';
+        delBtn.addEventListener('click', function () {
+          syncNotificationsFromDOM();
+          currentFormNotifications.splice(idx, 1);
+          renderFormNotifications();
+        });
+        row.appendChild(delBtn);
+
+        list.appendChild(row);
+      })(i);
+    }
+  }
+
+  /* ═══════ Quick-Add Parser ═══════ */
+  function setupQuickAdd() {
+    var inp = document.getElementById('quick-add-input');
+    inp.addEventListener('input', onQuickInput);
+    inp.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { onQuickInput(); handleSave(); }
+    });
+  }
+
+  function onQuickInput() {
+    var text = document.getElementById('quick-add-input').value;
+    var p = parseQuick(text);
+    showChips(p);
+    // Sync to form fields in real time
+    document.getElementById('field-title').value  = p.title;
+    document.getElementById('field-course').value = p.course;
+    document.getElementById('field-opens').value  = p.open_date || '';
+    document.getElementById('field-due').value    = p.due_date;
+    document.getElementById('field-work-start').value = p.work_start ? toLocalDT(p.work_start) : '';
+    document.getElementById('field-work-end').value   = p.work_end   ? toLocalDT(p.work_end)   : '';
+  }
+
+  function parseQuick(text) {
+    var r = { title: '', course: '', open_date: '', due_date: '', work_start: '', work_end: '' };
+    var rem = text;
+
+    // #Course
+    var cm = rem.match(/#(\S+)/);
+    if (cm) { r.course = cm[1]; rem = rem.replace(cm[0], ''); }
+
+    // work <date> <time> <duration>
+    var wm = rem.match(/\bwork\s+(today|tom(?:orrow)?|mon|tue|wed|thu|fri|sat|sun|\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)\s+(\d{1,2}(?::\d{2})?(?:am|pm)?)\s+(\d+(?:\.\d+)?h(?:\d+m)?|\d+m)\b/i);
+    if (wm) {
+      var wd = resolveDay(wm[1]);
+      var tp = parseTime(wm[2]);
+      var dur = parseDur(wm[3]);
+      var parts = wd.split('-');
+      var s = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), tp.h, tp.m, 0, 0);
+      var e = new Date(s.getTime() + dur * 60000);
+      r.work_start = s.toISOString();
+      r.work_end   = e.toISOString();
+      rem = rem.replace(wm[0], '');
+    }
+
+    // opens / open <date>
+    var om = rem.match(/\b(?:opens|open)[:\s]+\s*(today|tom(?:orrow)?|mon|tue|wed|thu|fri|sat|sun|\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)\b/i);
+    if (om) {
+      r.open_date = resolveDay(om[1]);
+      rem = rem.replace(om[0], '');
+    }
+
+    // due / for / by / on <date>
+    var dm = rem.match(/\b(?:due|for|by|on)[:\s]+\s*(today|tom(?:orrow)?|mon|tue|wed|thu|fri|sat|sun|\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)\b/i);
+    if (dm) {
+      r.due_date = resolveDay(dm[1]);
+      rem = rem.replace(dm[0], '');
+    }
+
+    r.title = rem.replace(/\s+/g, ' ').trim();
+    return r;
+  }
+
+  function resolveDay(s) {
+    var l = s.toLowerCase().trim();
+    var d = new Date(); d.setHours(0,0,0,0);
+    if (l === 'today') return dateStr(d);
+    if (l === 'tom' || l === 'tomorrow') { d.setDate(d.getDate()+1); return dateStr(d); }
+    var di = DAY_ABBR.indexOf(l);
+    if (di >= 0) {
+      var diff = di - d.getDay();
+      if (diff <= 0) diff += 7;
+      d.setDate(d.getDate() + diff);
+      return dateStr(d);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+
+    // Match D.M, DD.MM, D/M, DD/MM with optional year (.YYYY or /YYYY)
+    var dmMatch = s.match(/^(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?$/);
+    if (dmMatch) {
+      var day = parseInt(dmMatch[1], 10);
+      var month = parseInt(dmMatch[2], 10);
+      var year = dmMatch[3] ? parseInt(dmMatch[3], 10) : d.getFullYear();
+      if (year < 100) year += 2000;
+      // If date is earlier in the year than today and no year was specified, assume next year
+      if (!dmMatch[3]) {
+        var targetDate = new Date(year, month - 1, day);
+        if (targetDate < d) {
+          year += 1;
+        }
+      }
+      return year + '-' + pad(month) + '-' + pad(day);
+    }
+
+    return '';
+  }
+
+  function parseTime(s) {
+    var m = s.toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?(am|pm)?$/);
+    if (!m) return { h: 0, m: 0 };
+    var h = parseInt(m[1], 10);
+    var mi = m[2] ? parseInt(m[2], 10) : 0;
+    if (m[3] === 'pm' && h < 12) h += 12;
+    if (m[3] === 'am' && h === 12) h = 0;
+    return { h: h, m: mi };
+  }
+
+  function parseDur(s) {
+    var l = s.toLowerCase(), t = 0;
+    var hm = l.match(/(\d+(?:\.\d+)?)h/);
+    var mm = l.match(/(\d+)m/);
+    if (hm) t += parseFloat(hm[1]) * 60;
+    if (mm) t += parseInt(mm[1], 10);
+    return t || 60;
+  }
+
+  function showChips(parsed) {
+    var c = document.getElementById('preview-chips');
+    c.innerHTML = '';
+    if (parsed.course) {
+      var ch = document.createElement('span');
+      ch.className = 'preview-chip course';
+      ch.style.backgroundColor = courseColor(parsed.course);
+      ch.textContent = '📚 ' + parsed.course;
+      c.appendChild(ch);
+    }
+    if (parsed.open_date) {
+      var ch0 = document.createElement('span');
+      ch0.className = 'preview-chip due';
+      ch0.style.backgroundColor = '#E0F2FE';
+      ch0.style.color = '#0369A1';
+      ch0.textContent = '📂 Opens: ' + shortDate(parsed.open_date);
+      c.appendChild(ch0);
+    }
+    if (parsed.due_date) {
+      var ch2 = document.createElement('span');
+      ch2.className = 'preview-chip due';
+      ch2.textContent = '📅 Due: ' + shortDate(parsed.due_date);
+      c.appendChild(ch2);
+    }
+    if (parsed.work_start) {
+      var ch3 = document.createElement('span');
+      ch3.className = 'preview-chip work';
+      ch3.textContent = '⏰ ' + timeRange(parsed.work_start, parsed.work_end);
+      c.appendChild(ch3);
+    }
+    if (parsed.title) {
+      var ch4 = document.createElement('span');
+      ch4.className = 'preview-chip title';
+      ch4.textContent = parsed.title;
+      c.appendChild(ch4);
+    }
+  }
+
+  function clearChips() { document.getElementById('preview-chips').innerHTML = ''; }
+
+  /* ═══════ Toast ═══════ */
+  function showToast(msg, type) {
+    var c = document.getElementById('toast-container');
+    var t = document.createElement('div');
+    t.className = 'toast ' + (type || 'info');
+    t.textContent = msg;
+    c.appendChild(t);
+    requestAnimationFrame(function () { t.classList.add('visible'); });
+    setTimeout(function () {
+      t.classList.remove('visible');
+      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 300);
+    }, 3000);
+  }
+
+  /* ═══════ Utility ═══════ */
+  function formatSingleReminder(m) {
+    m = parseInt(m, 10);
+    if (isNaN(m) || m < 0) return '';
+    if (m === 0) return 'At time';
+    if (m % 10080 === 0) return (m / 10080) + 'w';
+    if (m % 1440 === 0) return (m / 1440) + 'd';
+    if (m % 60 === 0) return (m / 60) + 'h';
+    return m + 'm';
+  }
+
+  function reminderBadgeLabel(minsList) {
+    if (minsList === undefined || minsList === null || minsList === '') return '';
+    var parts = Array.isArray(minsList) ? minsList : String(minsList).split(',');
+    var formatted = [];
+    for (var i = 0; i < parts.length; i++) {
+      var s = String(parts[i]).trim();
+      if (s !== '') {
+        var f = formatSingleReminder(s);
+        if (f && formatted.indexOf(f) === -1) formatted.push(f);
+      }
+    }
+    if (formatted.length === 0) return '';
+    if (formatted.length <= 2) return formatted.join(', ');
+    return formatted.slice(0, 2).join(', ') + ' (+' + (formatted.length - 2) + ')';
+  }
+
+  function dateStr(d) {
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function shortDate(s) {
+    if (!s) return '';
+    var today = dateStr(new Date());
+    if (s === today) return 'Today';
+    var tom = new Date(); tom.setDate(tom.getDate() + 1);
+    if (s === dateStr(tom)) return 'Tomorrow';
+    var parts = s.split('-');
+    if (parts.length === 3) {
+      var m = parseInt(parts[1], 10) - 1;
+      var d = parseInt(parts[2], 10);
+      if (m >= 0 && m < 12) return MON_ABBR[m] + ' ' + d;
+    }
+    return s;
+  }
+
+  function formatDateHeader(s) {
+    var today = dateStr(new Date());
+    if (s === today) return 'Today';
+    var tom = new Date(); tom.setDate(tom.getDate() + 1);
+    if (s === dateStr(tom)) return 'Tomorrow';
+    var parts = s.split('-');
+    if (parts.length === 3) {
+      var d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0);
+      return DAY_FULL[d.getDay()] + ', ' + MON_ABBR[d.getMonth()] + ' ' + d.getDate();
+    }
+    return s;
+  }
+
+  function timeRange(startIso, endIso) {
+    if (!startIso) return '';
+    var s = new Date(startIso);
+    var e = endIso ? new Date(endIso) : new Date(s.getTime() + 3600000);
+    return fmtTime(s) + ' – ' + fmtTime(e);
+  }
+
+  function fmtTime(d) {
+    var h = d.getHours(), m = d.getMinutes();
+    var ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return h + (m ? ':' + pad(m) : '') + ' ' + ap;
+  }
+
+  function toLocalDT(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()) +
+           'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function courseColor(name) {
+    if (!name) return '#808080';
+    if (courseSettings && courseSettings[name] && courseSettings[name].color) {
+      return courseSettings[name].color;
+    }
+    // Check if any task has a stored colour for this course
+    for (var i = 0; i < tasks.length; i++) {
+      if (tasks[i].course === name && tasks[i].course_color) {
+        return tasks[i].course_color;
+      }
+    }
+    // Fallback to hash-based colour from Google Calendar palette
+    var h = 0;
+    for (var i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
+    return GCAL_COLORS[Math.abs(h) % GCAL_COLORS.length].hex;
+  }
+
+  function tmpId() { return 'tmp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8); }
+
+  function findTask(id) {
+    for (var i = 0; i < tasks.length; i++) { if (tasks[i].task_id === id) return tasks[i]; }
+    return null;
+  }
+  function taskIndex(id) {
+    for (var i = 0; i < tasks.length; i++) { if (tasks[i].task_id === id) return i; }
+    return -1;
+  }
+  function replaceTask(id, data) {
+    var i = taskIndex(id);
+    if (i >= 0) tasks[i] = data;
+  }
+  function mergeObj(a, b) {
+    var r = {};
+    for (var k in a) r[k] = a[k];
+    for (var k2 in b) if (b[k2] !== undefined) r[k2] = b[k2];
+    if (b.open_date === '')     r.open_date = '';
+    if (b.due_date === '')      r.due_date = '';
+    if (b.work_start === '')    r.work_start = '';
+    if (b.work_end === '')      r.work_end = '';
+    if (b.description === '')   r.description = '';
+    if (b.reminder_mins === '') r.reminder_mins = '';
+    return r;
+  }
+  function groupBy(arr, fn) {
+    var g = {};
+    for (var i = 0; i < arr.length; i++) {
+      var k = fn(arr[i]);
+      if (!g[k]) g[k] = [];
+      g[k].push(arr[i]);
+    }
+    return g;
+  }
+
+})();
+</script>
